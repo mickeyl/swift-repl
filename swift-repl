@@ -1,0 +1,167 @@
+#!/usr/bin/env bash
+#
+# swift-repl — Launch a Swift REPL with modules from a local Swift package.
+#
+# Creates a temporary dynamic library wrapper around the package's library
+# products, then starts `swift repl` with the right flags to make them
+# importable. The original package is never modified.
+#
+# Usage:
+#   swift-repl [MODULE ...]
+#
+# If no modules are given, all library product names from the current
+# directory's Package.swift are imported automatically.
+#
+# Examples:
+#   swift-repl              # imports all library products
+#   swift-repl VIN          # imports only VIN
+#   swift-repl Foo Bar      # imports Foo and Bar
+#
+# Requirements: swift (5.4+), python3, bash
+
+set -euo pipefail
+
+VERSION="1.0.0"
+
+if [[ "${1:-}" == "--version" ]]; then
+    echo "swift-repl $VERSION"
+    exit 0
+fi
+
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    cat <<'USAGE'
+Usage: swift-repl [MODULE ...]
+
+Launch a Swift REPL with modules from a local Swift package available
+for import — without modifying the package.
+
+If no module names are given, all library products are detected
+automatically from Package.swift.
+
+Options:
+  --help, -h       Show this help message
+  --version        Show version number
+
+Examples:
+  swift-repl              # auto-detect and import all library products
+  swift-repl VIN          # import only the VIN module
+  swift-repl Foo Bar      # import Foo and Bar
+USAGE
+    exit 0
+fi
+
+PKG_DIR="$(pwd)"
+
+if [[ ! -f "$PKG_DIR/Package.swift" ]]; then
+    echo "Error: No Package.swift found in current directory." >&2
+    echo "Run this from the root of a Swift package." >&2
+    exit 1
+fi
+
+PKG_JSON=$(swift package dump-package 2>/dev/null)
+
+# Parse swift-tools-version from the package
+TOOLS_VERSION=$(head -1 "$PKG_DIR/Package.swift" | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' || echo "5.9")
+
+# Extract platform requirements so the wrapper package satisfies them
+PLATFORMS=$(echo "$PKG_JSON" \
+    | python3 -c "
+import json, sys
+pkg = json.load(sys.stdin)
+platforms = pkg.get('platforms', [])
+if not platforms:
+    sys.exit(0)
+entries = []
+for p in platforms:
+    name = p.get('platformName', '')
+    ver = p.get('version', '')
+    mapping = {'macos': '.macOS', 'ios': '.iOS', 'tvos': '.tvOS', 'watchos': '.watchOS', 'visionos': '.visionOS'}
+    swift_name = mapping.get(name, '')
+    if swift_name and ver:
+        entries.append(f'{swift_name}(\"{ver}\")')
+if entries:
+    print('platforms: [' + ', '.join(entries) + '],')
+" 2>/dev/null || echo "")
+
+# Extract the package name (used in .product(package:))
+PKG_NAME=$(echo "$PKG_JSON" \
+    | python3 -c "import json,sys; print(json.load(sys.stdin)['name'])" 2>/dev/null)
+
+# Determine modules: from arguments or by detecting library products
+if [[ $# -gt 0 ]]; then
+    MODULES=("$@")
+else
+    MODULES=($(echo "$PKG_JSON" \
+        | python3 -c "
+import json, sys
+pkg = json.load(sys.stdin)
+for p in pkg.get('products', []):
+    if p.get('type', {}).get('library') is not None:
+        print(p['name'])
+" 2>/dev/null))
+    if [[ ${#MODULES[@]} -eq 0 ]]; then
+        echo "Error: Could not detect library products. Specify module names explicitly." >&2
+        exit 1
+    fi
+    echo "Detected modules: ${MODULES[*]}"
+fi
+
+TMPDIR_ROOT="${TMPDIR:-/tmp}"
+REPL_DIR=$(mktemp -d "${TMPDIR_ROOT}swift-repl.XXXXXX")
+trap 'rm -rf "$REPL_DIR"' EXIT
+
+# Generate .product() dependency entries
+PRODUCT_DEPS=""
+for mod in "${MODULES[@]}"; do
+    PRODUCT_DEPS+="                .product(name: \"$mod\", package: \"$PKG_NAME\"),"$'\n'
+done
+
+cat > "$REPL_DIR/Package.swift" <<EOF
+// swift-tools-version: $TOOLS_VERSION
+import PackageDescription
+
+let package = Package(
+    name: "SwiftREPL",
+    $PLATFORMS
+    products: [
+        .library(name: "REPLLib", type: .dynamic, targets: ["REPLLib"]),
+    ],
+    dependencies: [
+        .package(path: "$PKG_DIR"),
+    ],
+    targets: [
+        .target(
+            name: "REPLLib",
+            dependencies: [
+$PRODUCT_DEPS
+            ]
+        ),
+    ]
+)
+EOF
+
+# Re-export all requested modules via @_exported import
+mkdir -p "$REPL_DIR/Sources/REPLLib"
+IMPORTS=""
+for mod in "${MODULES[@]}"; do
+    IMPORTS+="@_exported import $mod"$'\n'
+done
+cat > "$REPL_DIR/Sources/REPLLib/Exports.swift" <<EOF
+$IMPORTS
+EOF
+
+echo "Building modules…"
+cd "$REPL_DIR"
+swift build --quiet 2>&1
+
+# Locate the platform-specific build directory
+TRIPLE_DIR=$(find "$REPL_DIR/.build" -maxdepth 1 -type d \( -name "*-apple-*" -o -name "*-unknown-linux-*" \) | head -1)
+if [[ -z "$TRIPLE_DIR" ]]; then
+    echo "Error: Could not find platform build directory." >&2
+    exit 1
+fi
+BUILD_DIR="$TRIPLE_DIR/debug"
+
+echo "Launching Swift REPL (modules: ${MODULES[*]})…"
+echo "Tip: Type 'import ${MODULES[0]}' to get started."
+swift repl -I "$BUILD_DIR/Modules" -L "$BUILD_DIR" -lREPLLib
